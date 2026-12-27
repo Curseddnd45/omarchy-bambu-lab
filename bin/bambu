@@ -3,7 +3,7 @@
 #
 #   bambu trust --host <address>   pin the printer's certificate; run once
 #   bambu watch                    stream printer state as NDJSON, a line per change
-#   bambu camera                   stream chamber camera frames; prints each path
+#   bambu camera [stills|rtsp]     stream chamber camera frames; prints each path
 #   bambu stop | pause | resume    control a running print
 #   bambu light on | off           the chamber light
 #   bambu demo on | off            fixed state for screenshots; commands become no-ops
@@ -234,7 +234,7 @@ EOF
 # Nothing here reaches argv: the access code would be readable in ps for as
 # long as the process lives, and `watch` lives as long as the shell does.
 run_mqtt() {
-  local mode="$1" host serial code fingerprint
+  local mode="$1" camera="${2:-stills}" host serial code fingerprint
 
   host="${HOST:-$(pinned host || true)}"
   serial="${SERIAL:-$(pinned serial || true)}"
@@ -259,6 +259,7 @@ run_mqtt() {
   fi
 
   BAMBU_MODE="$mode" \
+  BAMBU_CAMERA="$camera" \
   BAMBU_HOST="$host" \
   BAMBU_SERIAL="$serial" \
   BAMBU_FINGERPRINT="$fingerprint" \
@@ -322,6 +323,13 @@ case "${1:-status}" in
     run_mqtt watch
     ;;
   camera)
+    # stills is the port-6000 protocol of the P1 and A1 families; rtsp is the
+    # port-322 video stream of the X1, H2, P2, P3 and X2 families. The panel
+    # picks by model, and the choice can be overridden on the command line.
+    case "${2:-stills}" in
+      stills|rtsp) ;;
+      *) die "camera takes stills or rtsp" ;;
+    esac
     # Nothing to pose with in demo mode: a still of somebody else's printer
     # would be somebody else's printer, and a fake one would look fake.
     if demo_on; then
@@ -335,7 +343,7 @@ case "${1:-status}" in
     fi
     private_dir "$CONFIG_DIR" || report '"The config directory is not one of ours."'
     private_dir "$CACHE_DIR" || report '"The cache directory is not one of ours."'
-    run_mqtt camera
+    run_mqtt camera "${2:-stills}"
     ;;
   stop|pause|resume)
     # Every command is a no-op while the demo is posing, so a click during a

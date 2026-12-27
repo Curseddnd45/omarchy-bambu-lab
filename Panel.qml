@@ -90,11 +90,16 @@ Panel {
   // were downstairs is still announced when you get back.
   property bool celebrating: false
 
-  // The newest camera frame on disk, and whether the camera is answering at
-  // all. Frames arrive as whole files with a fresh name each time: Qt caches an
-  // image by its URL, so a file rewritten in place would keep showing the
-  // first frame it ever read.
+  // The camera frame on screen, and the two pictures it is drawn through.
+  // Swapping one Image's source makes it blink empty while the new picture
+  // loads, which at twelve frames a second looks like flicker. Instead each
+  // new frame loads into the hidden Image and only comes to the front once it
+  // is ready: `side` is "a" or "b" while a picture is up, and "" before the
+  // first one. `frame` stays the path of the picture currently on screen.
   property string frame: ""
+  property string frameA: ""
+  property string frameB: ""
+  property string side: ""
   property bool cameraOk: false
   property string cameraError: ""
   // The demo has no camera to pose with: a still of the author's own printer
@@ -118,16 +123,21 @@ Panel {
   readonly property string model: state && state.model ? state.model : ""
   readonly property string title: model !== "" ? model : "Bambu Lab"
 
-  // Which printers this camera works on. The port-6000 still image is what the
-  // P1 and A1 families offer; an X1, H2 or P2 serves RTSP instead, which is a
-  // different thing to build and is not built. Rather than pointing a
-  // connection at a port that will not answer, those models are told plainly.
-  readonly property bool cameraCapable: {
-    if (model === "") return true            // unknown: try, and find out
+  // Which camera protocol this printer speaks. The P1 and A1 families serve
+  // JPEG stills on port 6000; the X1, H2, P2, P3 and X2 families serve RTSPS
+  // video on port 322, which the script turns into a moving sequence of frames.
+  // A model that has not named itself yet gets the stills protocol, which is
+  // also what this always asked for before.
+  readonly property string cameraKind: {
     var name = model.toUpperCase()
-    if (/\b(X1|H2|P2|X2)/.test(name)) return false
-    return true
+    if (/\b(X1|H2|H3|P2|P3|X2)/.test(name)) return "rtsp"
+    return "stills"
   }
+
+  // An RTSP printer with LAN Only Liveview switched off reports rtsp_url as
+  // "disable" (and keeps port 322 shut), so there is no point knocking.
+  readonly property bool cameraOff: cameraKind === "rtsp" && state !== null
+                                   && state.rtsp_off === true
 
   // The mark wears the bar's own colour. Tinting it with the running filament
   // was tried and dropped: a bar is a row of theme-coloured glyphs, and one
@@ -174,6 +184,20 @@ Panel {
   // External text goes through this before it reaches the shared bar tooltip,
   // whose textFormat belongs to the shell rather than to us.
   function plain(s) { return String(s || "").replace(/[<>]/g, "") }
+
+  // Bring a loaded picture to the front. Until it is ready the picture that
+  // was already up keeps showing, so there is never an empty frame.
+  function showFrame(which) {
+    if (which === "a") {
+      if (root.frameA === "" || root.side === "a") return
+      root.side = "a"
+      root.frame = root.frameA
+    } else {
+      if (root.frameB === "" || root.side === "b") return
+      root.side = "b"
+      root.frame = root.frameB
+    }
+  }
 
   function minutes(total) {
     var n = Math.max(0, Math.floor(total))
@@ -235,8 +259,9 @@ Panel {
   // a panel that is shut.
   Process {
     id: cameraProc
-    running: root.opened && root.showCamera && root.connected && root.cameraCapable
-    command: root.cmd(["camera"])
+    running: root.opened && root.showCamera && root.connected
+             && !root.cameraOff
+    command: root.cmd(["camera", root.cameraKind])
     stdout: SplitParser {
       onRead: function(line) {
         var message
@@ -248,7 +273,10 @@ Panel {
         if (message.type === "frame") {
           root.cameraOk = true
           root.cameraError = ""
-          root.frame = String(message.path || "")
+          var path = String(message.path || "")
+          if (path === "") return
+          if (root.side === "a") root.frameB = path
+          else root.frameA = path
           return
         }
         if (message.type === "camera") {
@@ -544,11 +572,16 @@ Panel {
           color: Util.alpha(root.foreground, 0.05)
           clip: true
 
+          // Two pictures, one loading behind the other. The one on top is the
+          // frame you see; the lower one is already holding the next frame,
+          // or is loading it. Each one is kept on a path of its own, because
+          // an Image does not reload a source whose URL has not changed.
           Image {
-            id: chamber
+            id: chamberA
             anchors.fill: parent
-            visible: root.frame !== ""
-            source: root.frame !== "" ? "file://" + root.frame : ""
+            visible: root.frameA !== "" && !root.cameraOff
+            z: root.side === "a" ? 2 : 1
+            source: root.frameA !== "" ? "file://" + root.frameA : ""
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
             // Each frame is its own file, so nothing is gained by keeping the
@@ -563,6 +596,21 @@ Panel {
             // is being thrown away.
             sourceSize.width: 1920
             sourceSize.height: 1080
+            onStatusChanged: if (status === Image.Ready) root.showFrame("a")
+          }
+
+          Image {
+            id: chamberB
+            anchors.fill: parent
+            visible: root.frameB !== "" && !root.cameraOff
+            z: root.side === "b" ? 2 : 1
+            source: root.frameB !== "" ? "file://" + root.frameB : ""
+            fillMode: Image.PreserveAspectCrop
+            asynchronous: true
+            cache: false
+            sourceSize.width: 1920
+            sourceSize.height: 1080
+            onStatusChanged: if (status === Image.Ready) root.showFrame("b")
           }
 
           // What stands in for the picture. Faint on purpose: it is a space
@@ -571,7 +619,7 @@ Panel {
             anchors.centerIn: parent
             width: parent.width - root.pad * 2
             spacing: Style.space(8)
-            visible: root.frame === ""
+            visible: root.frame === "" || root.cameraOff
 
             Text {
               textFormat: Text.PlainText
@@ -587,12 +635,14 @@ Panel {
               Layout.fillWidth: true
               horizontalAlignment: Text.AlignHCenter
               wrapMode: Text.WordWrap
-              text: !root.cameraCapable
-                    ? "This printer sends video rather than stills, which this does not read yet."
+              text: root.cameraOff
+                    ? "Turn on LAN Only Liveview on the printer. LAN Only Mode can stay off."
                     : root.cameraDemo
                       ? "Camera"
                       : root.cameraError !== ""
-                        ? "No camera. Turn on LAN Mode Liveview on the printer; LAN Only Mode can stay off."
+                        ? (root.cameraKind === "rtsp"
+                           ? "No camera. Check that LAN Only Liveview is on at the printer."
+                           : "No camera. Turn on LAN Mode Liveview on the printer; LAN Only Mode can stay off.")
                         : "Looking for the camera…"
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall

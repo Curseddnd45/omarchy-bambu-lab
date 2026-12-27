@@ -18,7 +18,7 @@ omarchy plugin enable jankeesvw.bambu-lab
 omarchy bar move jankeesvw.bambu-lab --section right
 ```
 
-Nothing else to install. The printer speaks MQTT and this speaks MQTT, in a few hundred lines written on the Python standard library, so there is no package to add.
+Nothing else to install for the P1 and A1 families. The X1, H2, P2, P3 and X2 families stream video instead, and the widget turns that into frames with `ffmpeg`, which an Omarchy install already has. Everything spoken to the printer itself, MQTT and the camera protocols, is a few hundred lines written on the Python standard library, so there is no package to add.
 
 It leans on what an Omarchy install already has: `python3`, `jq`, `openssl` and `sha256sum` for talking to the printer, and `notify-send`, `xdg-open` and `wl-copy` for the notifications, the error links and the copy buttons. If one of the last three is missing, that feature quietly does nothing and the rest carries on.
 
@@ -68,7 +68,7 @@ The mark in your bar wakes up within a few seconds.
 
 ![Connected and idle](screenshots/connected-idle.png)
 
-**The chamber**, a frame or two a second. A P1 has no video stream to offer, so this is a sequence of stills, which is enough to answer the question you opened the panel for. It only runs while the panel is open.
+**The chamber**, live while the panel is open. The X1, H2, P2, P3 and X2 families stream video, which is played at a dozen frames a second; a P1 or A1 has no video stream to offer, so those send stills a frame or two a second instead. Either way it is enough to answer the question you opened the panel for, and it only runs while the panel is open.
 
 **The AMS**, one spool per slot in the colour the printer reports, with the type underneath. The spool feeding the nozzle gets a ring around it. Two-tone filaments are drawn in both their colours. A slot with nothing in it is drawn as an empty holder rather than left out, so the four slots stay where you expect them.
 
@@ -108,7 +108,7 @@ Built and tested against a **P1S**.
 
 **Watching works on all of them.** The MQTT protocol, covering state, AMS, temperatures and progress, is shared across the X1, P1, A1 and H2 families, and the printer names itself, so the panel says which one it is rather than guessing.
 
-**The camera works on the P1 and A1 families.** Those serve stills on port 6000, which is what this reads. An X1, H2 or P2 serves RTSP video instead, which this does not read; those printers are told so in place of a picture.
+**The camera works on all of them, by one of two protocols.** The P1 and A1 families serve stills on port 6000, which is what the panel reads from those. The X1, H2, P2, P3 and X2 families serve RTSPS video on port 322 instead, which the panel plays through `ffmpeg`; on those models turn on **LAN Only Liveview** at the printer (LAN Only Mode itself can stay off), or port 322 stays closed and the panel says so. Video only runs while the panel is open, and the access code is never put on ffmpeg's command line.
 
 **The buttons are the other way round.** The cloud-blocks-local-control behaviour above is P1-only, so an X1 or an A1 should take stop, pause and resume without being put in LAN Only mode.
 
@@ -131,7 +131,7 @@ Right-click the bar and choose Configure, or edit `~/.config/omarchy/shell.json`
 ```bash
 bambu status                 # what is set up and what is missing
 bambu watch                  # printer state as JSON, a line per change
-bambu camera                 # chamber frames; prints the path of each
+bambu camera [stills|rtsp]   # chamber frames; stills is port 6000, rtsp is port 322; prints each path
 bambu pause | resume | stop
 bambu light on | off
 bambu demo on | off          # fixed data for screenshots; commands do nothing
@@ -157,7 +157,7 @@ That reads two local files and nothing else, so it answers straight away whether
 
 **This is not the printer you trusted.** Something else is answering on that address, usually because the printer took a new DHCP lease and another device took its old one. Check the address on the printer screen, then run `bambu trust --host <new address>` and confirm the serial matches.
 
-**The camera stays empty.** LAN Mode Liveview is off at the printer, or the printer is an X1, H2 or P2, which serve video rather than stills.
+**The camera stays empty.** LAN Mode Liveview is off at the printer. On an X1, H2, P2, P3 or X2 that setting is called **LAN Only Liveview**; without it the printer reports the stream as disabled and port 322 stays shut. Turning it on does not require LAN Only Mode. On a P1 or A1 the panel reads stills from port 6000 instead; if `ffmpeg` is missing, video printers cannot be read.
 
 **A button did nothing.** See LAN Only mode, above.
 

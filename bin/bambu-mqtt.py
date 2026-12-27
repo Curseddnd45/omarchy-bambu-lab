@@ -17,6 +17,7 @@ Three modes:
     MODE=watch      hold the connection open, print NDJSON state to stdout
     MODE=camera     hold the chamber camera open, write JPEG frames to the
                     cache directory and print the path of each one
+                    (BAMBU_CAMERA=stills|rtsp, default stills)
     MODE=stop|pause|resume|light-on|light-off
                     connect, send the one command, print {"ok":true}, exit
 
@@ -29,21 +30,32 @@ worth as much as physical access to the printer:
     BAMBU_ACCESS_CODE   the LAN access code from the printer screen
     BAMBU_FINGERPRINT   sha256 of the pinned certificate, hex
     BAMBU_CACHE         where camera frames go (camera mode only)
+    BAMBU_CAMERA        stills (port 6000) or rtsp (port 322)
 """
 
 import hashlib
 import json
 import os
+import signal
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
+import urllib.parse
 
 MQTT_PORT = 8883
-# The chamber camera. A separate protocol on a separate port, but behind the
-# same certificate, so the same pin covers both.
+# The chamber camera. The P1 and A1 families serve JPEG stills on port 6000;
+# the X1, H2, P2, P3 and X2 families serve RTSPS video on port 322 instead.
+# Both sit behind the printer's certificate, so the same pin covers them.
 CAMERA_PORT = 6000
+RTSP_PORT = 322
+RTSP_PATH = "/streaming/live/1"
+# The panel is about as wide as a phone, so 960x540 is plenty and keeps the
+# decode-and-re-encode loop cheap while the panel is open.
+RTSP_FPS = 12
+RTSP_WIDTH = 960
 
 # Printers live on DHCP leases, so the address in the settings is a guess about
 # who is listening and not a statement about who they are. The pin is what
@@ -70,6 +82,7 @@ BACKOFF_MAX = 60
 # to keep showing the first frame it ever read; a new name each time sidesteps
 # the whole question.
 FRAME_SLOTS = 4
+MAX_CAMERA_FRAME = 8_000_000
 
 
 def emit(obj):
@@ -588,6 +601,13 @@ def snapshot(state):
         for node in lights if isinstance(node, dict)
     )
 
+    # On an RTSP printer, LAN Only Liveview off shows up here as "disable" (and
+    # port 322 stays shut). The panel uses this to explain instead of trying.
+    ipcam = state.get("ipcam")
+    if not isinstance(ipcam, dict):
+        ipcam = {}
+    rtsp = str(ipcam.get("rtsp_url") or "").strip().lower()
+
     errors = []
     for entry in state.get("hms") or []:
         if not isinstance(entry, dict):
@@ -634,6 +654,7 @@ def snapshot(state):
         },
         "print_error": number(state.get("print_error")),
         "errors": errors,
+        "rtsp_off": rtsp == "disable",
     }
 
 
@@ -754,7 +775,13 @@ def watch(host, serial, code, fingerprint):
 # --------------------------------------------------------------------- camera
 
 
-def camera(host, code, fingerprint, cache):
+def camera(host, code, fingerprint, cache, kind="stills"):
+    if kind == "rtsp":
+        return camera_rtsp(host, code, fingerprint, cache)
+    return camera_stills(host, code, fingerprint, cache)
+
+
+def camera_stills(host, code, fingerprint, cache):
     """Hold the chamber camera open, writing each frame out as a file.
 
     The camera is its own small protocol rather than anything standard: one
@@ -830,6 +857,203 @@ def camera(host, code, fingerprint, cache):
         finally:
             try:
                 sock.close()
+            except OSError:
+                pass
+        time.sleep(backoff)
+        backoff = min(BACKOFF_MAX, backoff * 2)
+
+
+def write_live_script(cache, host, code):
+    """Write the temporary ffconcat script that points ffmpeg at the printer.
+
+    ffmpeg takes its input URL on the command line, which is readable in
+    /proc/<pid>/cmdline, and that URL carries the access code. The concat
+    demuxer reads the same URL out of a private 0600 file instead, so the
+    credential stays off the process list. The options ride in the same file:
+    the certificate is checked against the pinned fingerprint just before
+    launch, and ffmpeg cannot pin a leaf fingerprint itself, so it is told not
+    to re-verify the chain.
+
+    Returns the path, or None if the cache directory would not take it.
+    """
+    userinfo = urllib.parse.quote(code, safe="")
+    url = "rtsps://bblp:%s@%s:%d%s" % (userinfo, host, RTSP_PORT, RTSP_PATH)
+    body = (
+        "ffconcat version 1.0\n"
+        "file '%s'\n"
+        "option tls_verify 0\n"
+        "option rtsp_transport tcp\n"
+        "option timeout 15000000\n" % url
+    )
+    path = os.path.join(cache, "live-%d.ffconcat" % os.getpid())
+    temp = path + ".part"
+    try:
+        handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(handle, body.encode("utf-8"))
+        finally:
+            os.close(handle)
+        os.replace(temp, path)
+        return path
+    except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return None
+
+
+def jpeg_frames(stream):
+    """Cut whole JPEGs out of ffmpeg's image2pipe output.
+
+    A pipe is a byte stream and JPEG has no length prefix, so frames are cut
+    at the SOI and EOI markers the encoder writes. Byte stuffing keeps both
+    markers out of the entropy-coded data.
+    """
+    buf = bytearray()
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            return
+        buf.extend(chunk)
+        while True:
+            start = buf.find(b"\xff\xd8\xff")
+            if start < 0:
+                # Keep the last two bytes in case a marker was split by a read.
+                if len(buf) > 2:
+                    del buf[:-2]
+                break
+            if start:
+                del buf[:start]
+            end = buf.find(b"\xff\xd9", 2)
+            if end < 0:
+                break
+            frame = bytes(buf[:end + 2])
+            del buf[:end + 2]
+            yield frame
+        # A stream that is not JPEG at all must not grow this forever.
+        if len(buf) > MAX_CAMERA_FRAME:
+            buf.clear()
+
+
+def stop_child(child):
+    if child is None:
+        return
+    try:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if child.stdout is not None:
+        try:
+            child.stdout.close()
+        except OSError:
+            pass
+
+
+def camera_rtsp(host, code, fingerprint, cache):
+    """Pull the printer's RTSPS stream and hand the panel moving JPEG frames.
+
+    The X1, H2, P2, P3 and X2 families serve H.264 video over RTSPS on port
+    322 rather than stills on port 6000, and port 322 only opens while LAN Only
+    Liveview is switched on at the printer. ffmpeg does the RTSP, decode and
+    JPEG encode; the frames turn over in the same four cache files as stills
+    mode, so the panel draws both kinds of camera the same way.
+    """
+    slot = 0
+    backoff = 1
+
+    # Quickshell stops the camera by ending this process; make sure the ffmpeg
+    # child is taken down with it rather than left pulling the stream.
+    def leave(_signum, _frame):
+        raise SystemExit(0)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(signum, leave)
+        except (ValueError, OSError):
+            pass
+
+    while True:
+        # Pin first: the certificate is what says the address still belongs to
+        # this printer, before ffmpeg hands it the access code over that link.
+        try:
+            probe = connect_tls(host, RTSP_PORT, fingerprint)
+            probe.close()
+        except Untrusted as e:
+            emit({"type": "camera", "ok": False, "fatal": True,
+                  "error": "This is not the printer you trusted. Run: bambu trust",
+                  "fingerprint": e.seen})
+            return 1
+        except (OSError, ssl.SSLError):
+            emit({"type": "camera", "ok": False, "error": "no camera"})
+            time.sleep(backoff)
+            backoff = min(BACKOFF_MAX, backoff * 2)
+            continue
+
+        script = write_live_script(cache, host, code)
+        if script is None:
+            emit({"type": "camera", "ok": False, "error": "the camera cache is not writable"})
+            time.sleep(backoff)
+            backoff = min(BACKOFF_MAX, backoff * 2)
+            continue
+
+        args = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "concat", "-safe", "0",
+            "-protocol_whitelist", "file,rtsp,rtsps,tcp,tls,udp",
+            "-i", script,
+            "-an", "-sn", "-dn",
+            "-vf", "fps=%d,scale=%d:-2:flags=fast_bilinear" % (RTSP_FPS, RTSP_WIDTH),
+            "-c:v", "mjpeg", "-q:v", "6",
+            "-f", "image2pipe", "-",
+        ]
+        # The access code is in the script file, not in this environment, so
+        # keep it out of ffmpeg's environment too.
+        child_env = {k: v for k, v in os.environ.items()
+                     if k not in ("BAMBU_ACCESS_CODE", "BAMBU_FINGERPRINT")}
+        child = None
+        seen_any = False
+        try:
+            try:
+                child = subprocess.Popen(args, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL,
+                                         stdin=subprocess.DEVNULL,
+                                         bufsize=0, env=child_env)
+            except OSError:
+                emit({"type": "camera", "ok": False,
+                      "error": "ffmpeg is needed to read this printer's video"})
+                time.sleep(backoff)
+                backoff = min(BACKOFF_MAX, backoff * 2)
+                continue
+
+            backoff = 1
+            try:
+                for frame in jpeg_frames(child.stdout):
+                    path = write_frame(cache, slot, frame)
+                    slot = (slot + 1) % FRAME_SLOTS
+                    if path:
+                        if not seen_any:
+                            seen_any = True
+                            emit({"type": "camera", "ok": True})
+                        emit({"type": "frame", "path": path})
+            except BrokenPipeError:
+                raise
+            except OSError:
+                pass
+            emit({"type": "camera", "ok": False, "error": "the camera stopped"})
+        finally:
+            stop_child(child)
+            try:
+                os.unlink(script)
             except OSError:
                 pass
         time.sleep(backoff)
@@ -982,7 +1206,8 @@ def main():
     if mode == "watch":
         return watch(host, serial, code, fingerprint)
     if mode == "camera":
-        return camera(host, code, fingerprint, env("BAMBU_CACHE"))
+        return camera(host, code, fingerprint, env("BAMBU_CACHE"),
+                      os.environ.get("BAMBU_CAMERA") or "stills")
     if mode in COMMANDS:
         return command(mode, host, serial, code, fingerprint)
     sys.exit("bambu-mqtt: unknown mode %r" % mode)

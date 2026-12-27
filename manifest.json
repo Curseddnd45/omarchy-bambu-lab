@@ -51,7 +51,7 @@
         "type": "boolean",
         "label": "Show the chamber camera",
         "defaultValue": true,
-        "description": "The view inside the printer, at the top of the panel. A P1 has no video stream to offer, so this is a sequence of stills at a frame or two a second -- enough to see whether the print is still stuck to the plate. It needs LAN Mode Liveview switched on at the printer, and it only runs while the panel is open."
+        "description": "The view inside the printer, at the top of the panel. The X1, H2, P2, P3 and X2 families stream video (needs LAN Only Liveview on at the printer and ffmpeg, which Omarchy already has); the P1 and A1 families send stills a frame or two a second. It only runs while the panel is open."
       },
       {
         "key": "finishHoldMin",
